@@ -48,7 +48,7 @@ Route::get('/dashboard', function () {
 
     if ($user->role_user === 'superadmin') {
         // SUPERADMIN: lihat semua, termasuk yang id_user null
-        $productCount  = Product::count();
+        $productCount  = Product::where('is_active', 1)->count();
         $categoryCount = Category::count();
         $movementCount = StockMovement::count();
 

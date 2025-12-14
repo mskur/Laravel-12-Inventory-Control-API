@@ -14,12 +14,22 @@ class ProductApiController extends Controller
     /**
      * GET /api/products
      * List produk aktif + paginate
+     * - superadmin : semua
+     * - user biasa : miliknya sendiri
      */
     public function index(Request $request)
     {
+        $user = $request->user();
+
         $query = Product::with('category')
             ->where('is_active', true);
 
+        // 🔒 ROLE FILTER
+        if ($user->role_user !== 'superadmin') {
+            $query->where('id_user', $user->id_user);
+        }
+
+        // 🔍 SEARCH
         if ($search = $request->q) {
             $query->where(function ($q) use ($search) {
                 $q->where('name_product', 'like', "%{$search}%")
@@ -27,17 +37,65 @@ class ProductApiController extends Controller
             });
         }
 
-        $products = $query->orderBy('name_product')->paginate(10);
+        $products = $query
+            ->orderBy('name_product')
+            ->paginate(10);
 
         return new ProductResource(true, 'List Data Produk', $products);
     }
 
+public function search(Request $request)
+{
+    $user = $request->user();
+    $q    = trim($request->q);
+
+    if (strlen($q) < 2) {
+        return response()->json([
+            'success' => true,
+            'data' => [],
+        ]);
+    }
+
+    $query = Product::where('is_active', true);
+
+    // 🔒 ROLE FILTER
+    if ($user->role_user !== 'superadmin') {
+        $query->where(function ($x) use ($user) {
+            $x->where('id_user', $user->id_user)
+              ->orWhereNull('id_user'); // optional
+        });
+    }
+
+    $products = $query
+        ->where(function ($x) use ($q) {
+            $x->where('name_product', 'like', "%{$q}%")
+              ->orWhere('id_product', 'like', "%{$q}%");
+        })
+        ->orderBy('name_product')
+        ->limit(5)
+        ->get([
+            'id_product',
+            'name_product',
+            'stock_product',
+            'unit_product',
+        ]);
+
+    return response()->json([
+        'success' => true,
+        'data' => $products,
+    ]);
+}
+
+
     /**
      * POST /api/products
      * Tambah produk baru (+ upload foto)
+     * - id_user otomatis dari token
      */
     public function store(Request $request)
     {
+        $user = $request->user();
+
         $validator = Validator::make($request->all(), [
             'name_product'   => 'required',
             'id_category'    => 'nullable|exists:categories,id_category',
@@ -50,38 +108,36 @@ class ProductApiController extends Controller
         ]);
 
         if ($validator->fails()) {
-            // sama seperti contoh, balikin error 422
             return response()->json($validator->errors(), 422);
         }
 
-        // kalau di Model Product kamu SUDAH ada boot() yang generate id_product,
-        // bagian ini boleh dihapus dan cukup Product::create([...]) tanpa id_product.
+        // 🔢 GENERATE ID PRODUK
         $last = Product::orderBy('id_product', 'desc')->first();
-        if (!$last) {
+        if (! $last) {
             $newId = 'PRD0001';
         } else {
             $num   = (int) substr($last->id_product, 3);
             $newId = 'PRD' . str_pad($num + 1, 4, '0', STR_PAD_LEFT);
         }
 
+        // 🖼️ UPLOAD FOTO
         $photoPath = null;
         if ($request->hasFile('photo_product')) {
-            // Simpan ke storage/app/public/products
             $photoPath = $request->file('photo_product')->store('products', 'public');
         }
 
         $product = Product::create([
-            'id_product'    => $newId,
-            'id_user'       => null, // nanti bisa diisi kalau mau dihubungkan ke user
-            'id_category'   => $request->id_category,
-            'name_product'  => $request->name_product,
-            'purchase_price'=> $request->purchase_price,
-            'selling_price' => $request->selling_price,
-            'stock_product' => $request->stock_product,
-            'unit_product'  => $request->unit_product,
-            'photo_product' => $photoPath,
-            'desc_product'  => $request->desc_product,
-            'is_active'     => true,
+            'id_product'     => $newId,
+            'id_user'        => $user->id_user, // 🔥 PENTING
+            'id_category'    => $request->id_category,
+            'name_product'   => $request->name_product,
+            'purchase_price' => $request->purchase_price,
+            'selling_price'  => $request->selling_price,
+            'stock_product'  => $request->stock_product,
+            'unit_product'   => $request->unit_product,
+            'photo_product'  => $photoPath,
+            'desc_product'   => $request->desc_product,
+            'is_active'      => true,
         ]);
 
         return new ProductResource(true, 'Produk berhasil ditambahkan', $product);
@@ -89,14 +145,26 @@ class ProductApiController extends Controller
 
     /**
      * GET /api/products/{id}
-     * Detail produk (PRD0001 dst)
+     * Detail produk
+     * - user biasa TIDAK boleh lihat produk orang lain
      */
-    public function show($id)
+    public function show(Request $request, $id)
     {
+        $user = $request->user();
+
         $product = Product::with('category')->find($id);
 
         if (! $product) {
             return new ProductResource(false, 'Produk tidak ditemukan', null);
+        }
+
+        // 🔒 CEK KEPEMILIKAN
+        if ($user->role_user !== 'superadmin' &&
+            $product->id_user !== $user->id_user) {
+            return response()->json([
+                'success' => false,
+                'message' => 'Akses ditolak',
+            ], 403);
         }
 
         return new ProductResource(true, 'Detail produk', $product);
@@ -104,14 +172,26 @@ class ProductApiController extends Controller
 
     /**
      * PUT /api/products/{id}
-     * Update produk (+ bisa ganti foto)
+     * Update produk
+     * - user biasa hanya boleh update miliknya sendiri
      */
     public function update(Request $request, $id)
     {
+        $user = $request->user();
+
         $product = Product::find($id);
 
         if (! $product) {
             return new ProductResource(false, 'Produk tidak ditemukan', null);
+        }
+
+        // 🔒 CEK KEPEMILIKAN
+        if ($user->role_user !== 'superadmin' &&
+            $product->id_user !== $user->id_user) {
+            return response()->json([
+                'success' => false,
+                'message' => 'Akses ditolak',
+            ], 403);
         }
 
         $validator = Validator::make($request->all(), [
@@ -130,47 +210,57 @@ class ProductApiController extends Controller
             return response()->json($validator->errors(), 422);
         }
 
-        // handle foto baru
+        // 🖼️ FOTO BARU
         if ($request->hasFile('photo_product')) {
-            if ($product->photo_product && Storage::disk('public')->exists($product->photo_product)) {
+            if ($product->photo_product &&
+                Storage::disk('public')->exists($product->photo_product)) {
                 Storage::disk('public')->delete($product->photo_product);
             }
 
-            $product->photo_product = $request->file('photo_product')->store('products', 'public');
+            $product->photo_product =
+                $request->file('photo_product')->store('products', 'public');
         }
 
-        $product->id_category    = $request->id_category;
-        $product->name_product   = $request->name_product;
-        $product->purchase_price = $request->purchase_price;
-        $product->selling_price  = $request->selling_price;
-        $product->stock_product  = $request->stock_product;
-        $product->unit_product   = $request->unit_product;
-        $product->desc_product   = $request->desc_product;
-
-        // Kalau is_active dikirim, update. Kalau tidak, biarkan nilai lama
-        if ($request->has('is_active')) {
-            $product->is_active = (bool) $request->is_active;
-        }
-
-        $product->save();
+        $product->update([
+            'id_category'    => $request->id_category,
+            'name_product'   => $request->name_product,
+            'purchase_price' => $request->purchase_price,
+            'selling_price'  => $request->selling_price,
+            'stock_product'  => $request->stock_product,
+            'unit_product'   => $request->unit_product,
+            'desc_product'   => $request->desc_product,
+            'is_active'      => $request->has('is_active')
+                                ? (bool) $request->is_active
+                                : $product->is_active,
+        ]);
 
         return new ProductResource(true, 'Produk berhasil diubah', $product);
     }
 
     /**
      * DELETE /api/products/{id}
-     * Nonaktifkan produk (bukan delete)
+     * Nonaktifkan produk
+     * - user biasa hanya boleh hapus miliknya sendiri
      */
-    public function destroy($id)
+    public function destroy(Request $request, $id)
     {
+        $user = $request->user();
+
         $product = Product::find($id);
 
         if (! $product) {
             return new ProductResource(false, 'Produk tidak ditemukan', null);
         }
 
-        // ❌ jangan di-delete
-        // ✅ cukup nonaktifkan
+        // 🔒 CEK KEPEMILIKAN
+        if ($user->role_user !== 'superadmin' &&
+            $product->id_user !== $user->id_user) {
+            return response()->json([
+                'success' => false,
+                'message' => 'Akses ditolak',
+            ], 403);
+        }
+
         $product->is_active = false;
         $product->save();
 
